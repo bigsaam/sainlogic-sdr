@@ -36,10 +36,23 @@ bool get_next_sample();
 // Clears all data from buffer
 void reset_sampler();
 
-// Total level transitions seen on the sampled pin since boot.
-// A tap that is disconnected (or dead) reads a constant level and so
-// never increments this. This is the single most useful health signal:
-// zero edges means the wires, not the decoder, are the problem.
+// The second tap line, watched only so it can be reported on. A pin that is
+// never sampled can still be told apart from a dead one, which is how a
+// swapped pair gets caught.
+void set_aux_pin(uint8_t pin);
+
+// Total level transitions seen on each tap line since boot.
+//
+// A disconnected or undriven line reads a constant level and so never
+// increments. This is the single most useful health signal: the data line
+// should climb by thousands per packet, while the strobe moves only a
+// handful of times per packet. If those two are the wrong way round, the
+// wires are on the wrong pins.
 uint32_t edge_count();
+uint32_t aux_edge_count();
+
+// Current logic level of each line, to tell "flat low" from "flat high".
+bool sample_level();
+bool aux_level();
 
 #endif

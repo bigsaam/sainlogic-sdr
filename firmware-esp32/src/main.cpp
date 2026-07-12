@@ -67,6 +67,8 @@ uint32_t overruns = 0;
 uint32_t last_decode_ms = 0;
 uint32_t last_status_ms = 0;
 uint32_t last_mqtt_try_ms = 0;
+uint32_t last_data_edges = 0;
+uint32_t last_strobe_edges = 0;
 
 // Log to serial and, when connected, to MQTT. Serial still works if you happen
 // to have it wired, but nothing depends on it.
@@ -82,6 +84,10 @@ void setup_wifi() {
   WiFi.setHostname(OTA_HOSTNAME);
   // Let the ESP32 reconnect on its own rather than blocking the sampler.
   WiFi.setAutoReconnect(true);
+  // Modem sleep pushes LAN round-trips to 150ms+ and starves the OTA socket
+  // badly enough that updates fail part-way through. This board is mains
+  // powered, so there is nothing to gain by letting the radio doze.
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   Serial.print("Connecting to ");
@@ -152,8 +158,16 @@ void mqtt_reconnect() {
 }
 
 void publish_status() {
-  const uint32_t edges = edge_count();
-  const bool tap_alive = edges > 0;
+  const uint32_t data_edges = edge_count();
+  const uint32_t strobe_edges = aux_edge_count();
+
+  // Rates matter more than totals: a line that ticked once at boot and then sat
+  // flat is not carrying data, even though its total is non-zero.
+  const uint32_t data_rate = data_edges - last_data_edges;
+  const uint32_t strobe_rate = strobe_edges - last_strobe_edges;
+  last_data_edges = data_edges;
+  last_strobe_edges = strobe_edges;
+
   const uint32_t since_decode =
       (last_decode_ms == 0) ? 0 : (millis() - last_decode_ms);
   const bool stale = (last_decode_ms == 0) || (since_decode > STALE_AFTER_MS);
@@ -165,20 +179,28 @@ void publish_status() {
   json += "\"packets_decoded\": " + String(packets_decoded) + ", ";
   json += "\"crc_failures\": " + String(crc_failures) + ", ";
   json += "\"overruns\": " + String(overruns) + ", ";
-  json += "\"tap_edges\": " + String(edges) + ", ";
-  // tap_alive == false means the GPIO4 wire is flat: not connected, or the
-  // console is not driving it. That is exactly how this bridge failed before.
-  json += "\"tap_alive\": " + String(tap_alive ? "true" : "false") + ", ";
+  // GPIO4 should carry the PPM stream: thousands of edges per packet. GPIO5 is
+  // the strobe: a handful per packet. If those are the wrong way round, the two
+  // signal wires are on the wrong pins.
+  json += "\"data_gpio4_edges\": " + String(data_edges) + ", ";
+  json += "\"data_gpio4_new\": " + String(data_rate) + ", ";
+  json += "\"data_gpio4_level\": " + String(sample_level() ? 1 : 0) + ", ";
+  json += "\"strobe_gpio5_edges\": " + String(strobe_edges) + ", ";
+  json += "\"strobe_gpio5_new\": " + String(strobe_rate) + ", ";
+  json += "\"strobe_gpio5_level\": " + String(aux_level() ? 1 : 0) + ", ";
   json += "\"seconds_since_decode\": " + String(since_decode / 1000) + ", ";
   json += "\"stale\": " + String(stale ? "true" : "false");
   json += "}";
 
   client.publish(TOPIC_STATUS, json.c_str(), true);
 
-  if (!tap_alive) {
-    log_line("WARNING: no edges on GPIO4 - the console tap looks disconnected");
+  if (data_rate == 0 && strobe_rate == 0) {
+    log_line("WARNING: both tap lines are flat - check the wires and GND");
+  } else if (data_rate == 0 && strobe_rate > 0) {
+    log_line("WARNING: GPIO5 is moving but GPIO4 is flat - the two signal "
+             "wires look SWAPPED (data belongs on GPIO4)");
   } else if (stale) {
-    log_line("WARNING: tap is active but nothing has decoded recently");
+    log_line("WARNING: data line is active but nothing has decoded recently");
   }
 }
 
@@ -211,6 +233,7 @@ void setup() {
   pinMode(PIN_STROBE, INPUT);
   pinMode(PIN_DATA, INPUT);
   set_sample_pin(PIN_DATA);
+  set_aux_pin(PIN_STROBE);
 
   setup_wifi();
   setup_ota();
