@@ -30,9 +30,18 @@
 #include "data_decode.h"
 #include "secrets.h"
 
-// Console tap. GPIO5 goes low during receive; GPIO4 carries the data.
-#define PIN_STROBE 5
-#define PIN_DATA 4
+// Console tap.
+//
+// Upstream (ESP8266) had data on GPIO4 and the receive strobe on GPIO5. On THIS
+// board the data stream is measurably on GPIO5: it carries ~500 edges per
+// packet (~1000 per 30s at the outdoor unit's ~16s transmit interval), while
+// GPIO4 sits flat and never moves. Only the one wire is actually landed.
+//
+// That is fine. The strobe is not used for decoding - the PPM tracker syncs on
+// the data stream itself, and set_sample_pin() below is the only input that
+// feeds the decoder. GPIO4 is still watched, purely so it can be reported on.
+#define PIN_DATA 5
+#define PIN_STROBE 4
 
 // Target time between samples.
 // Expected samples/symbol = SAMPLE_PERIOD_US / 46.3us
@@ -179,15 +188,17 @@ void publish_status() {
   json += "\"packets_decoded\": " + String(packets_decoded) + ", ";
   json += "\"crc_failures\": " + String(crc_failures) + ", ";
   json += "\"overruns\": " + String(overruns) + ", ";
-  // GPIO4 should carry the PPM stream: thousands of edges per packet. GPIO5 is
-  // the strobe: a handful per packet. If those are the wrong way round, the two
-  // signal wires are on the wrong pins.
-  json += "\"data_gpio4_edges\": " + String(data_edges) + ", ";
-  json += "\"data_gpio4_new\": " + String(data_rate) + ", ";
-  json += "\"data_gpio4_level\": " + String(sample_level() ? 1 : 0) + ", ";
-  json += "\"strobe_gpio5_edges\": " + String(strobe_edges) + ", ";
-  json += "\"strobe_gpio5_new\": " + String(strobe_rate) + ", ";
-  json += "\"strobe_gpio5_level\": " + String(aux_level() ? 1 : 0) + ", ";
+  // The data line should carry ~500 edges per packet. The aux line is only
+  // watched, so a wire landing on the wrong pin shows up as the rates trading
+  // places rather than as silence.
+  json += "\"data_pin\": " + String(PIN_DATA) + ", ";
+  json += "\"data_edges\": " + String(data_edges) + ", ";
+  json += "\"data_new\": " + String(data_rate) + ", ";
+  json += "\"data_level\": " + String(sample_level() ? 1 : 0) + ", ";
+  json += "\"aux_pin\": " + String(PIN_STROBE) + ", ";
+  json += "\"aux_edges\": " + String(strobe_edges) + ", ";
+  json += "\"aux_new\": " + String(strobe_rate) + ", ";
+  json += "\"aux_level\": " + String(aux_level() ? 1 : 0) + ", ";
   json += "\"seconds_since_decode\": " + String(since_decode / 1000) + ", ";
   json += "\"stale\": " + String(stale ? "true" : "false");
   json += "}";
@@ -195,10 +206,11 @@ void publish_status() {
   client.publish(TOPIC_STATUS, json.c_str(), true);
 
   if (data_rate == 0 && strobe_rate == 0) {
-    log_line("WARNING: both tap lines are flat - check the wires and GND");
+    log_line("WARNING: both tap lines are flat - either nothing is arriving at "
+             "the console, or the wires/GND are not connected");
   } else if (data_rate == 0 && strobe_rate > 0) {
-    log_line("WARNING: GPIO5 is moving but GPIO4 is flat - the two signal "
-             "wires look SWAPPED (data belongs on GPIO4)");
+    log_line("WARNING: the data pin is flat but the aux pin is busy - the tap "
+             "wire is on the wrong pin (swap PIN_DATA and PIN_STROBE)");
   } else if (stale) {
     log_line("WARNING: data line is active but nothing has decoded recently");
   }
@@ -210,10 +222,15 @@ void decode_and_publish(const uint8_t *msg) {
     return;
   }
 
-  // get_temperature() is raw/10 - 40, which is Celsius. The upstream comment
-  // calling it Fahrenheit is wrong; only the JSON key needed correcting.
+  // get_temperature() returns FAHRENHEIT: the field is a 12-bit value with a
+  // 400 offset, scaled by 10, per the Cotech 36-7959 protocol this station
+  // speaks (rtl_433 protocol 153). raw/10 - 40 looks like the Celsius idiom but
+  // is not - it decodes to degF. Publishing it unconverted under a temp_c key
+  // reads ~72 in summer, which is obviously wrong once you look.
+  const float temp_c = (get_temperature(msg) - 32.0f) * 5.0f / 9.0f;
+
   String json = "{";
-  json += String("\"temp_c\": ") + String(get_temperature(msg)) + ", ";
+  json += String("\"temp_c\": ") + String(temp_c) + ", ";
   json += String("\"humidity_%\": ") + String(get_humidity(msg)) + ", ";
   json += String("\"wind_dir_deg\": ") + String(get_direction(msg)) + ", ";
   json += String("\"avr_wind_m/s\": ") + String(get_avr_wind_speed(msg)) + ", ";
